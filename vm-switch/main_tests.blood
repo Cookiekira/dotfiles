@@ -6,7 +6,8 @@ priv const DOWN: str = "/state/vm-switch/services-down"
 
 /// The programs behind the services, acting on a machine kept in `MemFs`: `/vms` lists the running
 /// VMs, `/klog` is the kernel log, `/release` the lines it gains when amdgpu loses the card, and
-/// `/broken` holds a command that fails, `/inert` one that only claims to work. `/log` records every command but the polled ones. Only
+/// `/broken` holds a command that fails, `/inert` one that only claims to work. `/unload` drops
+/// no_bus_reset while PipeWire comes back. `/log` records every command but the polled ones. Only
 /// exact command lines are known; an argument with a space shows its quotes.
 priv layer Programs: std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
@@ -40,7 +41,9 @@ priv layer Programs: std.sys.Process needs { std.sys.Fs } {
                     "systemctl --user start pipewire-pulse.socket pipewire.service" | "umbriel msg session-quit" => {},
                     "libvirt dominfo --help" | "libvirt start --help" => {},
                     "libvirt dominfo -- --help" | "libvirt dominfo -- Deleted" => ok = false,
-                    "pw-dump" if cmd.timeout_ns == 3_000_000_000 => {},
+                    "pw-dump" if cmd.timeout_ns == 3_000_000_000 => {
+                        if std.sys.Fs.exists("/unload")? { std.sys.Fs.remove_tree("/sys/module/no_bus_reset")? }
+                    },
                     _ if line.starts_with("systemd-run ") => {},
                     _ => fail std.sys.io(std.sys.IoKind.NotFound, "/unknown command: $line"),
                 }
@@ -381,5 +384,17 @@ test "start: starts no VM without PipeWire, which QEMU needs" {
         assert login(VM)? == 1
         assert std.sys.Fs.exists(DOWN)?
         assert !text("/log").contains("libvirt start")
+    }
+}
+
+test "start: starts no VM if no_bus_reset was unloaded while the services came back" {
+    for (gpu, audio) in [("amdgpu", "snd_hda_intel"), ("vfio-pci", "vfio-pci")] {
+        provide { Machine } {
+            install(gpu, audio)?
+            std.sys.write_text("/unload", "")?
+            assert login(VM)? == 1
+            assert stderr().contains("sudo modprobe no_bus_reset")
+            assert !text("/log").contains("libvirt start")
+        }
     }
 }

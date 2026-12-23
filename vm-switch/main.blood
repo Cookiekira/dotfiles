@@ -399,6 +399,8 @@ priv fn start_vm(vm: str) needs { std.sys.Clock, std.sys.Stdio, Card, Vms, Sessi
     // QEMU needs PipeWire for the VM's audio.
     restore()?
     check_card(.Live)?
+    // Again: the module could have been unloaded during the waits above.
+    require_no_bus_reset()?
     if !Vms.start(vm)? {
         fail Stop {
             why: "could not start $vm; the dGPU stays on vfio-pci. Retry with vm-switch vm $vm, or run vm-switch host."
