@@ -44,7 +44,6 @@ priv const VFIO: str = "vfio-pci"
 priv const CARD_NODE: str = "/dev/dri/by-path/pci-$GPU-card"
 priv const RENDER_NODE: str = "/dev/dri/by-path/pci-$GPU-render"
 
-/// Why the switch cannot go on, in words for the user.
 priv struct Stop { why: str }
 
 pub fn main() -> u8 needs { std.sys.Host } { provide { System } { run_command() } }
@@ -61,18 +60,14 @@ priv fn run_command() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, S
             }
             0
         } catch {
-            Stop { why } => failed(why),
+            Stop { why } => {
+                std.sys.Stdio.eprintln("vm-switch: $why")
+                Session.notify(why)
+                1
+            },
         }
     }
 }
-
-priv fn failed(why: str) -> u8 needs { std.sys.Stdio, Session } {
-    std.sys.Stdio.eprintln("vm-switch: $why")
-    Session.notify(why)
-    1
-}
-
-// ── What the program can see and do ─────────────────────────────────────────────────────────────
 
 /// PCI addresses can shift between boots (03:00.0 was a bridge on one); never touch another device.
 /// `Cached` reads the kernel's cached IDs and is safe while a guest owns the card. `Live` reads
@@ -295,8 +290,9 @@ priv fn write(name: str, text: str) needs { std.sys.Fs, std.sys.Env } fails { St
     } catch { e => fail Stop { why: "$e" } }
 }
 
+// Without `--`, a VM named --help would print virsh's help and count as success.
 priv fn virsh(verb: str, target: str) -> bool needs { std.sys.Process } fails { Stop } {
-    succeeds(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system $verb $target")?
+    succeeds(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system $verb -- $target")?
 }
 
 /// A command's stdout, or `.None` if it does not exit 0.
@@ -318,8 +314,6 @@ priv fn run(move built: Result<std.sys.Command, std.sys.ShError>, move stdout: s
     command.stderr = .Inherit
     try { std.sys.Process.run_status(command)? } catch { e => fail Stop { why: "could not run a command: $e" } }
 }
-
-// ── The switch ──────────────────────────────────────────────────────────────────────────────────
 
 priv fn request_vm(vm: str) needs { std.sys.Clock, std.sys.Stdio, Card, Vms, Session, Saved } fails { Stop } {
     check_card(.Cached)?
@@ -363,6 +357,7 @@ priv fn apply() needs { std.sys.Clock, std.sys.Stdio, Card, Binder, Vms, Session
     match request {
         .Vm { name } => {
             // Before the card moves: a VM that cannot start would leave the host without it.
+            require_no_bus_reset()?
             require_vm(name)?
             to_vfio()?
             start_vm(name)?
@@ -404,7 +399,6 @@ priv fn start_vm(vm: str) needs { std.sys.Clock, std.sys.Stdio, Card, Vms, Sessi
     // QEMU needs PipeWire for the VM's audio.
     restore()?
     check_card(.Live)?
-    require_no_bus_reset()?
     if !Vms.start(vm)? {
         fail Stop {
             why: "could not start $vm; the dGPU stays on vfio-pci. Retry with vm-switch vm $vm, or run vm-switch host."
@@ -430,7 +424,6 @@ priv fn to_host() needs { std.sys.Clock, Card, Binder, Vms } fails { Stop } {
     }
 }
 
-/// Brings back what `to_vfio` stops.
 priv fn restore() needs { Session, Saved } fails { Stop } {
     let down = []
     if !Session.start_lact() { down.push("lactd") }
@@ -438,8 +431,6 @@ priv fn restore() needs { Session, Saved } fails { Stop } {
     if !down.is_empty() { fail Stop { why: "could not restart ${std.text.join(down, " ")}" } }
     Saved.clear_services_down()?
 }
-
-// ── Checks ──────────────────────────────────────────────────────────────────────────────────────
 
 priv fn drivers() -> str needs { Card } { std.text.join([Card.driver(f.addr) for f in FUNCTIONS], " ") }
 
