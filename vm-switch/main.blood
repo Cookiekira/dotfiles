@@ -1,0 +1,350 @@
+/// Hot-switches the RX 7800 XT between the host desktop and a passthrough VM by logging out.
+///
+/// The switch runs as `vm-switch apply` from vm-switch.service, ordered before the graphical
+/// session: the greeter has exited and umbriel has not opened any GPU yet. The VMs declare the
+/// dGPU managed='no', so only this program moves it between drivers. Logs:
+///   journalctl --user -u vm-switch
+/// Needs the no_bus_reset module (DKMS, /usr/src/no-bus-reset-1, loaded at boot).
+/// Install, from this directory:
+///   blood build -o ~/.local/bin/vm-switch
+namespace vm_switch
+
+priv const USAGE: str = """
+    Hot-switch the RX 7800 XT between the host desktop and a passthrough VM by logging out.
+
+      vm-switch vm [NAME]   log out; at the next login the dGPU goes to vfio-pci and VM NAME
+                            (default AutoVirt) starts. If the dGPU is already on vfio-pci,
+                            start NAME right away.
+      vm-switch host        shut down running VMs, log out; at the next login the dGPU goes
+                            back to amdgpu.
+
+    """
+
+priv const DEFAULT_VM: str = "AutoVirt"
+priv const GPU: str = "0000:03:00.0"
+priv const FUNCS: [str; 2] = [GPU, "0000:03:00.1"]
+priv const IDS: [str; 2] = ["1002:747e", "1002:ab30"]
+priv const CARD_NODE: str = "/dev/dri/by-path/pci-$GPU-card"
+priv const RENDER_NODE: str = "/dev/dri/by-path/pci-$GPU-render"
+
+priv bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+/// Why the switch cannot go on, in words for the user.
+priv struct Stop { why: str }
+
+pub fn main() -> u8 needs { Machine, std.sys.Env } { run_command(std.os.args()) }
+
+/// The whole program, apart from `main` because a test cannot call `main`.
+priv fn run_command(args: Vec<str>) -> u8 needs { Machine, std.sys.Env } {
+    let command = args.get_cloned(0) ?? ""
+    try {
+        match command {
+            "vm" => request_vm(args.get_cloned(1) ?? DEFAULT_VM)?,
+            "host" => request_host()?,
+            "apply" => apply()?,
+            "restore" => restore_services()?,
+            _ => {
+                std.sys.Stdio.write_out(USAGE)?
+                return 2
+            },
+        }
+        0
+    } catch {
+        Stop { why } => failed(why),
+        std.sys.IoError { kind, path } => failed("$path: $kind"),
+        std.Malformed { .. } => failed("unreadable text in a system file"),
+    }
+}
+
+/// apply runs before the session is up, so the notification is posted a bit later.
+priv fn failed(why: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vm-switch: $why")
+    let _ = run(["systemd-run", "--user", "--quiet", "--on-active=15s", "--timer-property=AccuracySec=1s",
+        "notify-send", "-a", "vm-switch", "-u", "critical", "vm-switch", why.clone()]) ?? .None
+    1
+}
+
+/// Runs a program to its end. Its stdout if it exits 0, else `.None`; its stderr passes through.
+priv fn run(argv: Vec<str>) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status is std.sys.Exit.Code { code: 0 } { .Some(out.stdout) } else { .None }
+}
+
+priv fn virsh(verb: str, target: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    run(["/usr/bin/virsh", "-c", "qemu:///system", verb.clone(), target.clone()])?
+}
+
+priv fn active_vms() -> Vec<str> needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    let .Some(names) = virsh("list", "--name")? else { fail Stop { why: "could not list VMs" } }
+    [name.clone() for name in names.lines() if !name.is_empty()]
+}
+
+/// The driver that owns `func`, or "none".
+priv fn driver(func: str) -> str needs { std.sys.Fs } {
+    std.path.file_name(std.sys.Fs.read_link("/sys/bus/pci/devices/$func/driver") ?? "none") ?? "none"
+}
+
+priv fn drivers() -> str needs { std.sys.Fs } {
+    std.text.join([driver(func) for func in FUNCS], " ")
+}
+
+priv fn on_vfio() -> bool needs { std.sys.Fs } { drivers() == "vfio-pci vfio-pci" }
+
+priv fn on_host() -> bool needs { std.sys.Fs } {
+    drivers() == "amdgpu snd_hda_intel" && (std.sys.Fs.exists(CARD_NODE) ?? false)
+}
+
+/// PCI addresses can shift between boots (03:00.0 was a bridge on one); never touch another device.
+/// `Cached` reads the kernel's cached IDs and is safe while a guest owns the card. `Live` reads
+/// config space: a card that stopped answering after a guest returns ffff:ffff, and binding a
+/// driver to it hangs the host (2026-12-16: amdgpu took it for an SR-IOV VF and spun), so read it
+/// right before every driver change.
+@derive(Copy) priv enum Ids { Cached, Live }
+
+priv fn read_id(func: str, from: Ids) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = "/sys/bus/pci/devices/$func"
+    match from {
+        .Cached => {
+            let vendor = std.sys.Fs.read_text("$dir/vendor")?.trim()
+            let device = std.sys.Fs.read_text("$dir/device")?.trim()
+            "$vendor:$device".replace("0x", "")
+        },
+        .Live => {
+            let config = std.sys.Fs.open("$dir/config", std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move config)
+            let id = std.bytes.Bytes.new()
+            // Just these 4 bytes: reading on touches capability registers of a card that may be dead.
+            if std.sys.Fs.read_at(config, 0, 4, mut id)? != 4 { return "missing" }
+            let bytes = id.view_of()
+            let vendor = std.enc.hex_str_in([bytes[1], bytes[0]], .Lower)
+            let device = std.enc.hex_str_in([bytes[3], bytes[2]], .Lower)
+            "$vendor:$device"
+        },
+    }
+}
+
+priv fn check_card(from: Ids) needs { std.sys.Fs } fails { Stop } {
+    for i in 0..FUNCS.len() {
+        let func = FUNCS[i]
+        let want = IDS[i]
+        let id = read_id(func, from) ?? "missing"
+        if id == "ffff:ffff" {
+            fail Stop { why: "$func stopped responding; using it now could hang the host. Reboot to recover." }
+        }
+        if id != want {
+            fail Stop { why: "$func is $id, not the RX 7800 XT ($want); fix FUNCS in vm-switch and both VMs' hostdevs" }
+        }
+    }
+}
+
+/// A secondary bus reset after Windows has used the card leaves it dead and the host crawling or
+/// hung (2026-12-19/20). VFIO issues one when the VM resets and when QEMU exits; no_bus_reset
+/// vetoes both, and amdgpu recovers the card with its own mode1 reset when it takes the card back.
+priv fn require_no_bus_reset() needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    if !std.sys.Fs.exists("/sys/module/no_bus_reset")? {
+        fail Stop {
+            why: "no_bus_reset is not loaded, so the VM exiting would hang the host. Run: sudo modprobe no_bus_reset"
+        }
+    }
+}
+
+@derive(Copy) priv enum Handoff { Clean, Broken, Unconfirmed }
+
+/// amdgpu logs "initializing kernel modesetting" each time it takes the card, and "ttm finalized"
+/// once its last user lets go. If that last line comes from any other driver, amdgpu finished
+/// tearing down after vfio-pci bound the card, and QEMU opening the card then oopses the kernel
+/// (seen 2026-12-12, LACT held the card). Only a reboot clears that.
+/// Meaningful only while amdgpu does not own the card.
+priv fn handoff() -> Handoff needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    let .Some(log) = run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager"])? else {
+        fail Stop { why: "could not read the kernel log" }
+    }
+    let state = Handoff.Unconfirmed
+    for line in log.lines() {
+        if !line.contains("$GPU:") { continue }
+        if line.contains("ttm finalized") {
+            if !line.starts_with("amdgpu ") { return .Broken }
+            state = .Clean
+        } else if line.contains("initializing kernel modesetting") {
+            state = .Unconfirmed
+        }
+    }
+    state
+}
+
+priv fn require_clean_handoff(purpose: str) needs { std.sys.Process, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    for _ in 0..20 {
+        match handoff()? {
+            .Clean => return,
+            .Broken => fail Stop {
+                why: "amdgpu released the dGPU after vfio-pci took it, so it is not safe to $purpose. Reboot to recover."
+            },
+            .Unconfirmed => std.sys.Clock.sleep(std.time.millis(500)),
+        }
+    }
+    fail Stop {
+        why: "could not confirm that amdgpu let go of the dGPU cleanly, so it is not safe to $purpose. Reboot to recover."
+    }
+}
+
+priv fn start_vm(vm: str) needs { Machine } fails { Stop, std.sys.IoError } {
+    if !on_vfio() {
+        let now = drivers()
+        fail Stop {
+            why: "the dGPU functions are on: $now, not vfio-pci; not starting $vm. Run vm-switch host to go back."
+        }
+    }
+    require_clean_handoff("start a VM")?
+    // QEMU needs PipeWire for the VM's audio.
+    restore_services()?
+    check_card(.Live)?
+    require_no_bus_reset()?
+    let .Some(said) = virsh("start", vm)? else {
+        fail Stop {
+            why: "could not start $vm; the dGPU stays on vfio-pci. Retry with vm-switch vm $vm, or run vm-switch host."
+        }
+    }
+    std.sys.Stdio.write_out(said)?
+}
+
+/// Where a requested switch waits for the next login.
+priv fn pending_path() -> str needs { std.sys.Env } {
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if state.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        state = "$home/.local/state"
+    }
+    "$state/vm-switch/pending"
+}
+
+priv fn request(switch: str) needs { Machine, std.sys.Env } fails { std.sys.IoError } {
+    let pending = pending_path()
+    std.sys.Fs.make_dir_all(std.path.parent(pending) ?? "/")?
+    std.sys.write_text(pending, "$switch\n")?
+    std.sys.Stdio.write_out("Logging out; the switch happens at the next login.\n")?
+    if (run(["umbriel", "msg", "session-quit"]) ?? .None) is .None {
+        std.sys.Stdio.write_out("Could not reach umbriel; log out yourself to apply.\n")?
+    }
+}
+
+priv fn request_vm(vm: str) needs { Machine, std.sys.Env } fails { Stop, std.sys.IoError } {
+    check_card(.Cached)?
+    require_no_bus_reset()?
+    if virsh("dominfo", vm)? is .None { fail Stop { why: "there is no VM named $vm" } }
+    let running = std.text.join(active_vms()?, " ")
+    if !running.is_empty() { fail Stop { why: "already running: $running" } }
+    if on_vfio() { start_vm(vm)? } else { request("vm $vm")? }
+}
+
+priv fn request_host() needs { Machine, std.sys.Env } fails { Stop, std.sys.IoError } {
+    check_card(.Cached)?
+    if on_host() { fail Stop { why: "the dGPU is already on the host" } }
+    let deadline = std.sys.Clock.now() + 180_000_000_000
+    for vm in active_vms()? {
+        if virsh("shutdown", vm)? is .None { fail Stop { why: "could not shut down $vm" } }
+    }
+    loop {
+        let running = std.text.join(active_vms()?, " ")
+        if running.is_empty() { break }
+        if std.sys.Clock.now() >= deadline {
+            fail Stop { why: "still running after 3 minutes: $running. Shut Windows down, then retry." }
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    request("host")?
+}
+
+/// Brings back what `to_vfio` stops. The unit runs this after every `apply`, so the services
+/// return even when `apply` fails, traps or is killed for taking too long.
+priv fn restore_services() needs { std.sys.Process } fails { Stop } {
+    let down: Vec<str> = []
+    if (run(["systemctl", "--no-ask-password", "start", "lactd.service"]) ?? .None) is .None { down.push("lactd") }
+    // pipewire.service counts as started once forked; a client round trip proves it serves.
+    if (run(["systemctl", "--user", "start", "pipewire-pulse.socket", "pipewire.service"]) ?? .None) is .None
+        || (run(["timeout", "3s", "pw-dump"]) ?? .None) is .None { down.push("PipeWire") }
+    if !down.is_empty() {
+        let names = std.text.join(down, " ")
+        fail Stop { why: "could not restart $names" }
+    }
+}
+
+/// Processes left over from the session that just ended release the card within seconds.
+/// fuser sees only our own processes; require_clean_handoff catches any other holder.
+priv fn wait_until_free() needs { std.sys.Process, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    for _ in 0..30 {
+        if run(["fuser", "-s", CARD_NODE, RENDER_NODE])? is .None { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    let ps: Vec<str> = ["ps", "-o", "comm=", "-p"]
+    for pid in std.text.split_whitespace(run(["fuser", CARD_NODE, RENDER_NODE])? ?? "") { ps.push(pid.clone()) }
+    let holders = std.text.join(std.text.split_whitespace(run(ps)? ?? ""), " ")
+    fail Stop { why: "the dGPU is still in use by: $holders" }
+}
+
+priv fn to_vfio() needs { Machine } fails { Stop, std.sys.IoError } {
+    if on_vfio() { return }
+    // LACT (root) keeps the card open. Allowed without a password by
+    // /etc/polkit-1/rules.d/50-vm-switch-lactd.rules.
+    if run(["systemctl", "--no-ask-password", "stop", "lactd.service"])? is .None {
+        fail Stop { why: "could not stop lactd" }
+    }
+    // PipeWire keeps the card's HDMI audio open, and snd_hda_intel's unbind waits for it.
+    if run(["systemctl", "--user", "stop", "pipewire-pulse.socket", "pipewire.socket", "pipewire-pulse.service",
+        "wireplumber.service", "pipewire.service"])? is .None {
+        fail Stop { why: "could not stop PipeWire" }
+    }
+    wait_until_free()?
+    check_card(.Live)?
+    for func in FUNCS {
+        if driver(func) != "vfio-pci" && virsh("nodedev-detach", node(func))? is .None {
+            let now = drivers()
+            fail Stop {
+                why: "could not move $func to vfio-pci; the dGPU functions are on: $now. Run vm-switch host to go back."
+            }
+        }
+    }
+}
+
+/// libvirt's name for a PCI function.
+priv fn node(func: str) -> str {
+    let id = func.replace(":", "_").replace(".", "_")
+    "pci_$id"
+}
+
+priv fn to_host() needs { Machine } fails { Stop, std.sys.IoError } {
+    if on_host() { return }
+    if !active_vms()?.is_empty() { fail Stop { why: "a VM is still running; the dGPU stays with it" } }
+    if driver(GPU) != "amdgpu" { require_clean_handoff("give it back to the host")? }
+    check_card(.Live)?
+    for func in FUNCS {
+        // "none": a detach that unbound the host driver but failed before vfio-pci took over.
+        let current = driver(func)
+        if (current == "vfio-pci" || current == "none") && virsh("nodedev-reattach", node(func))? is .None {
+            let now = drivers()
+            fail Stop { why: "could not give $func back to the host; the dGPU functions are on: $now" }
+        }
+    }
+    for _ in 0..20 {
+        if on_host() { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    let now = drivers()
+    fail Stop { why: "the dGPU did not come back (functions on: $now); power off fully to recover" }
+}
+
+priv fn apply() needs { Machine, std.sys.Env } fails { Stop, std.sys.IoError, std.Malformed } {
+    let pending = pending_path()
+    let switch = std.sys.Fs.read_text(pending)?.trim()
+    std.sys.Fs.remove(pending)?
+    // The request may be from an earlier boot, where the addresses could differ.
+    check_card(.Cached)?
+    if switch == "host" { return to_host()? }
+    let vm = std.text.strip_prefix(switch, "vm ") catch {
+        NotFound { .. } => fail Stop { why: "unknown request: $switch" },
+    }
+    to_vfio()?
+    start_vm(vm)?
+}

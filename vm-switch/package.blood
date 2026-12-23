@@ -1,0 +1,5 @@
+Package {
+    name: "vm-switch"
+    entry: "vm_switch.main"
+    toolchain: "0.0.19"
+}
