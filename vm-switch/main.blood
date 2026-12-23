@@ -3,8 +3,8 @@
 /// dGPU managed='no', so only this program moves it between drivers.
 /// Needs the no_bus_reset module (DKMS, /usr/src/no-bus-reset-1, loaded at boot).
 ///
-/// Every outside effect is a service below, so a signature says what its function can do. Only a
-/// function that `needs { Binder }` can move the card.
+/// Every outside effect is a service below, and only the services' layers hold files or processes.
+/// So a signature says what its function can do: one without `Binder` cannot move the card.
 ///
 /// Install, from this directory:
 ///   blood build -o ~/.local/bin/vm-switch && systemctl --user daemon-reload
@@ -40,30 +40,28 @@ priv const FUNCTIONS: [Function; 2] = [
     Function { addr: GPU, id: "1002:747e", host_driver: "amdgpu" },
     Function { addr: "0000:03:00.1", id: "1002:ab30", host_driver: "snd_hda_intel" },
 ]
+priv const VFIO: str = "vfio-pci"
 priv const CARD_NODE: str = "/dev/dri/by-path/pci-$GPU-card"
 priv const RENDER_NODE: str = "/dev/dri/by-path/pci-$GPU-render"
 
 /// Why the switch cannot go on, in words for the user.
 priv struct Stop { why: str }
 
-pub fn main() -> u8 needs { std.sys.Host, System } { run_command() }
+pub fn main() -> u8 needs { std.sys.Host } { provide { System } { run_command() } }
 
 /// The whole program, apart from `main` because a test cannot call `main`.
-priv fn run_command() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, System } {
+priv fn run_command() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, System } {
     cli.run_as<Command>("", "") { command =>
         try {
             match command {
                 .Vm { name } => request_vm(name)?,
                 .Host => request_host()?,
                 .Apply => apply()?,
-                .Restore => if std.sys.Fs.exists(state_file("stopped")?)? { restore()? },
+                .Restore => if Saved.services_down()? { restore()? },
             }
             0
         } catch {
             Stop { why } => failed(why),
-            std.sys.IoError { kind, path } => failed("$path: $kind"),
-            std.Malformed { .. } => failed("the pending request is not text"),
-            std.json.Bad { .. } => failed("the pending request is damaged; ask for the switch again"),
         }
     }
 }
@@ -85,11 +83,12 @@ priv fn failed(why: str) -> u8 needs { std.sys.Stdio, Session } {
 
 @derive(Copy) priv enum Handoff { Clean, Broken, Unconfirmed }
 
-/// Looks at the card. Nothing here changes it.
-priv service Card default Card.Linux {
+/// Read-only.
+priv service Card {
     /// The driver that owns the function, or "none".
     fn driver(addr: str) -> str;
-    fn id(addr: str, from: Ids) -> str fails { std.sys.IoError, std.Malformed };
+    /// Vendor and device, or "missing".
+    fn id(addr: str, from: Ids) -> str;
     fn has_display_node() -> bool;
     fn is_open() -> bool fails { Stop };
     /// The names of our own processes that hold the card open.
@@ -99,13 +98,12 @@ priv service Card default Card.Linux {
     fn bus_reset_vetoed() -> bool;
 }
 
-/// Moves the card between drivers.
-priv service Binder default Binder.Virsh {
+priv service Binder {
     fn to_vfio(addr: str) -> bool fails { Stop };
     fn to_host(addr: str) -> bool fails { Stop };
 }
 
-priv service Vms default Vms.Virsh {
+priv service Vms {
     fn running() -> Vec<str> fails { Stop };
     fn defined(vm: str) -> bool fails { Stop };
     fn start(vm: str) -> bool fails { Stop };
@@ -113,7 +111,7 @@ priv service Vms default Vms.Virsh {
 }
 
 /// The user's login session and the services in it that hold the card.
-priv service Session default Session.Systemd {
+priv service Session {
     fn stop_lact() -> bool fails { Stop };
     fn stop_audio() -> bool fails { Stop };
     fn start_lact() -> bool;
@@ -122,38 +120,55 @@ priv service Session default Session.Systemd {
     fn notify(text: str);
 }
 
-priv bundle System = { Card.Linux, Binder.Virsh, Vms.Virsh, Session.Systemd }
+/// What outlives this process, in its state directory.
+priv service Saved {
+    fn put_request(request: Request) fails { Stop };
+    /// Hands the request over once, damaged or not: a bad one must not fail every login.
+    fn take_request() -> Request fails { Stop };
+    fn set_services_down() fails { Stop };
+    fn services_down() -> bool fails { Stop };
+    fn clear_services_down() fails { Stop };
+}
+
+priv bundle System = { Card.Linux, Binder.Virsh, Vms.Virsh, Session.Systemd, Saved.Files }
 
 priv layer Card.Linux: Card needs { std.sys.Fs, std.sys.Process } {
     fn driver(addr: str) -> str {
         std.path.file_name(std.sys.Fs.read_link("/sys/bus/pci/devices/$addr/driver") ?? "none") ?? "none"
     }
-    fn id(addr: str, from: Ids) -> str fails { std.sys.IoError, std.Malformed } {
+    fn id(addr: str, from: Ids) -> str {
         let dir = "/sys/bus/pci/devices/$addr"
-        match from {
-            .Cached => {
-                let vendor = std.sys.Fs.read_text("$dir/vendor")?.trim()
-                let device = std.sys.Fs.read_text("$dir/device")?.trim()
-                "$vendor:$device".replace("0x", "")
-            },
-            .Live => {
-                let config = std.sys.Fs.open("$dir/config", .Read)?
-                defer std.sys.Fs.close_quiet(move config)
-                // Only the ID: reading on touches the registers of a card that may be dead.
-                let id = std.sys.Fs.read_exact_at(config, 0, 4)?
-                let vendor = std.text.fmt_hex_u64(std.bytes.load_u16_le(id, 0).to_u64(), 4)
-                let device = std.text.fmt_hex_u64(std.bytes.load_u16_le(id, 2).to_u64(), 4)
-                "$vendor:$device"
-            },
+        try {
+            match from {
+                .Cached => {
+                    let vendor = std.sys.Fs.read_text("$dir/vendor")?.trim()
+                    let device = std.sys.Fs.read_text("$dir/device")?.trim()
+                    "$vendor:$device".replace("0x", "")
+                },
+                .Live => {
+                    let config = std.sys.Fs.open("$dir/config", .Read)?
+                    defer std.sys.Fs.close_quiet(move config)
+                    // Only the ID: reading on touches the registers of a card that may be dead.
+                    let id = std.sys.Fs.read_exact_at(config, 0, 4)?
+                    let vendor = std.text.fmt_hex_u64(std.bytes.load_u16_le(id, 0).to_u64(), 4)
+                    let device = std.text.fmt_hex_u64(std.bytes.load_u16_le(id, 2).to_u64(), 4)
+                    "$vendor:$device"
+                },
+            }
+        } catch {
+            std.sys.IoError { .. } => "missing",
+            std.Malformed { .. } => "missing",
         }
     }
     // Follows udev's link: the link alone does not prove that the node is there.
-    fn has_display_node() -> bool { is_there(CARD_NODE) }
+    fn has_display_node() -> bool {
+        (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(CARD_NODE))) is .Ok(_)
+    }
     fn is_open() -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"fuser -s $CARD_NODE $RENDER_NODE")? is .Some(_)
+        succeeds(try std.sys.ShBuilder"fuser -s $CARD_NODE $RENDER_NODE")?
     }
     fn holders() -> str fails { Stop } {
-        let pids = run(try std.sys.ShBuilder"fuser $CARD_NODE $RENDER_NODE")? ?? ""
+        let pids = output(try std.sys.ShBuilder"fuser $CARD_NODE $RENDER_NODE")? ?? ""
         let names = [(std.sys.Fs.read_text("/proc/$pid/comm") ?? "pid $pid").trim() for pid in std.text.split_whitespace(pids)]
         std.text.join(names, " ")
     }
@@ -162,7 +177,7 @@ priv layer Card.Linux: Card needs { std.sys.Fs, std.sys.Process } {
     /// finished tearing down after vfio-pci bound the card, and QEMU opening the card then oopses
     /// the kernel (seen 2026-12-12, LACT held the card). Only a reboot clears that.
     fn handoff() -> Handoff fails { Stop } {
-        let .Some(log) = run(try std.sys.ShBuilder"journalctl -k -b -o cat --no-pager")? else {
+        let .Some(log) = output(try std.sys.ShBuilder"journalctl -k -b -o cat --no-pager")? else {
             fail Stop { why: "could not read the kernel log" }
         }
         let state = Handoff.Unconfirmed
@@ -176,102 +191,149 @@ priv layer Card.Linux: Card needs { std.sys.Fs, std.sys.Process } {
         }
         state
     }
-    fn bus_reset_vetoed() -> bool { is_there("/sys/module/no_bus_reset") }
+    fn bus_reset_vetoed() -> bool {
+        (try std.sys.Fs.stat("/sys/module/no_bus_reset")) is .Ok(std.sys.Stat { kind: .Dir, .. })
+    }
 }
 
 priv layer Binder.Virsh: Binder needs { std.sys.Process } {
     fn to_vfio(addr: str) -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system nodedev-detach ${node_name(addr)}")? is .Some(_)
+        virsh("nodedev-detach", node_name(addr))?
     }
     fn to_host(addr: str) -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system nodedev-reattach ${node_name(addr)}")? is .Some(_)
+        virsh("nodedev-reattach", node_name(addr))?
     }
 }
 
-/// libvirt's name for a PCI function.
 priv fn node_name(addr: str) -> str { "pci_$addr".replace(":", "_").replace(".", "_") }
 
 priv layer Vms.Virsh: Vms needs { std.sys.Process } {
     fn running() -> Vec<str> fails { Stop } {
-        let .Some(names) = run(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system list --name")? else {
+        let .Some(names) = output(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system list --name")? else {
             fail Stop { why: "could not list VMs" }
         }
         [name.clone() for name in names.lines() if !name.is_empty()]
     }
     fn defined(vm: str) -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system dominfo $vm")? is .Some(_)
+        virsh("dominfo", vm)?
     }
     fn start(vm: str) -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system start $vm")? is .Some(_)
+        virsh("start", vm)?
     }
     fn shut_down(vm: str) -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system shutdown $vm")? is .Some(_)
+        virsh("shutdown", vm)?
     }
 }
 
 priv layer Session.Systemd: Session needs { std.sys.Process } {
     /// LACT runs as root. Allowed without a password by /etc/polkit-1/rules.d/50-vm-switch-lactd.rules.
     fn stop_lact() -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"systemctl --no-ask-password stop lactd.service")? is .Some(_)
+        succeeds(try std.sys.ShBuilder"systemctl --no-ask-password stop lactd.service")?
     }
     fn stop_audio() -> bool fails { Stop } {
-        run(try std.sys.ShBuilder"""
+        succeeds(try std.sys.ShBuilder"""
             systemctl --user stop pipewire-pulse.socket pipewire.socket
                 pipewire-pulse.service wireplumber.service pipewire.service
-            """)? is .Some(_)
+            """)?
     }
     fn start_lact() -> bool {
-        (run(try std.sys.ShBuilder"systemctl --no-ask-password start lactd.service") ?? .None) is .Some(_)
+        succeeds(try std.sys.ShBuilder"systemctl --no-ask-password start lactd.service") ?? false
     }
     // pipewire.service counts as started once forked; a client round trip proves it serves.
     fn start_audio() -> bool {
         let client = std.sys.command("pw-dump")
-        std.sys.timeout(mut client, 3_000_000_000)
-        (run(try std.sys.ShBuilder"systemctl --user start pipewire-pulse.socket pipewire.service") ?? .None) is .Some(_)
-            && (run(.Ok(client)) ?? .None) is .Some(_)
+        std.sys.timeout(mut client, std.time.seconds(3).ns.to_u64())
+        (succeeds(try std.sys.ShBuilder"systemctl --user start pipewire-pulse.socket pipewire.service") ?? false)
+            && (succeeds(.Ok(client)) ?? false)
     }
-    fn log_out() -> bool { (run(try std.sys.ShBuilder"umbriel msg session-quit") ?? .None) is .Some(_) }
+    fn log_out() -> bool { succeeds(try std.sys.ShBuilder"umbriel msg session-quit") ?? false }
     // apply runs before the session is up, so the notification is posted a bit later.
     fn notify(text: str) {
-        let _ = run(try std.sys.ShBuilder"""
+        let _ = succeeds(try std.sys.ShBuilder"""
             systemd-run --user --quiet --on-active=15s --timer-property=AccuracySec=1s
                 notify-send -a vm-switch -u critical vm-switch $text
-            """) ?? .None
+            """) ?? false
     }
 }
 
-/// Runs a program to its end. Its stdout if it exits 0, else `.None`; its stderr passes through.
-priv fn run(move built: Result<std.sys.Command, std.sys.ShError>) -> Option<str> needs { std.sys.Process } fails { Stop } {
+// vm-switch.service looks for this name too.
+priv const REQUEST: str = "pending"
+priv const SERVICES_DOWN: str = "services-down"
+
+priv layer Saved.Files: Saved needs { std.sys.Fs, std.sys.Env } {
+    fn put_request(request: Request) fails { Stop } { write(REQUEST, std.json.encode(request))? }
+    fn take_request() -> Request fails { Stop } {
+        let path = "${state_dir()?}/$REQUEST"
+        let saved = try {
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.remove(path)?
+            bytes
+        } catch { e => fail Stop { why: "$e" } }
+        std.json.decode_bytes<Request>(saved) ?? fail Stop { why: "the pending request is damaged; ask for the switch again" }
+    }
+    fn set_services_down() fails { Stop } { write(SERVICES_DOWN, "")? }
+    fn services_down() -> bool fails { Stop } {
+        let path = "${state_dir()?}/$SERVICES_DOWN"
+        std.sys.Fs.exists(path) ?? true
+    }
+    fn clear_services_down() fails { Stop } {
+        let path = "${state_dir()?}/$SERVICES_DOWN"
+        try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { e => fail Stop { why: "$e" } }
+    }
+}
+
+priv fn state_dir() -> str needs { std.sys.Env } fails { Stop } {
+    let .Some(state) = std.sys.state_dir() else { fail Stop { why: "HOME is not set" } }
+    "$state/vm-switch"
+}
+
+priv fn write(name: str, text: str) needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let dir = state_dir()?
     try {
-        let command = match move built { .Ok(c) => c, .Err(e) => fail e }
-        command.stderr = .Inherit
-        let out = std.sys.Process.run_status(command)?
-        if out.status is std.sys.Exit.Code { code: 0 } { Option.Some(out.stdout) } else { Option<str>.None }
-    } catch {
-        std.sys.IoError { kind, path } => fail Stop { why: "could not run $path: $kind" },
-        e => fail Stop { why: "bad command line: $e" },
-    }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/$name", text)?
+    } catch { e => fail Stop { why: "$e" } }
 }
 
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
+priv fn virsh(verb: str, target: str) -> bool needs { std.sys.Process } fails { Stop } {
+    succeeds(try std.sys.ShBuilder"/usr/bin/virsh -c qemu:///system $verb $target")?
+}
+
+/// A command's stdout, or `.None` if it does not exit 0.
+priv fn output(move built: Result<std.sys.Command, std.sys.ShError>) -> Option<str> needs { std.sys.Process } fails { Stop } {
+    let out = run(move built, .Capture)?
+    if out.status is std.sys.Exit.Code { code: 0 } { .Some(out.stdout) } else { .None }
+}
+
+priv fn succeeds(move built: Result<std.sys.Command, std.sys.ShError>) -> bool needs { std.sys.Process } fails { Stop } {
+    run(move built, .Null)?.status is std.sys.Exit.Code { code: 0 }
+}
+
+priv fn run(move built: Result<std.sys.Command, std.sys.ShError>, move stdout: std.sys.Stream) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    let command = match move built {
+        .Ok(c) => c,
+        .Err(e) => fail Stop { why: "bad command line: $e" },
+    }
+    command.stdout = move stdout
+    command.stderr = .Inherit
+    try { std.sys.Process.run_status(command)? } catch { e => fail Stop { why: "could not run a command: $e" } }
 }
 
 // ── The switch ──────────────────────────────────────────────────────────────────────────────────
 
-priv fn request_vm(vm: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Card, Vms, Session } fails { Stop, std.sys.IoError } {
+priv fn request_vm(vm: str) needs { std.sys.Clock, std.sys.Stdio, Card, Vms, Session, Saved } fails { Stop } {
     check_card(.Cached)?
     require_no_bus_reset()?
-    if !Vms.defined(vm)? { fail Stop { why: "could not find $vm in libvirt" } }
+    require_vm(vm)?
     let running = std.text.join(Vms.running()?, " ")
     if !running.is_empty() { fail Stop { why: "already running: $running" } }
     if on_vfio() { start_vm(vm)? } else { request(Request.Vm { name: vm.clone() })? }
 }
 
-priv fn request_host() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Card, Vms, Session } fails { Stop, std.sys.IoError } {
+priv fn request_host() needs { std.sys.Clock, std.sys.Stdio, Card, Vms, Session, Saved } fails { Stop } {
     check_card(.Cached)?
     if on_host() { fail Stop { why: "the dGPU is already on the host" } }
-    let deadline = std.sys.Clock.now() + 180_000_000_000
+    let deadline = std.sys.Clock.now() + std.time.seconds(180).ns.to_u64()
     for vm in Vms.running()? {
         if !Vms.shut_down(vm)? { fail Stop { why: "could not shut down $vm" } }
     }
@@ -286,23 +348,22 @@ priv fn request_host() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.S
     request(Request.Host)?
 }
 
-priv fn request(switch: Request) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Session } fails { Stop, std.sys.IoError } {
-    std.sys.write_text(state_file("pending")?, std.json.encode(switch))?
-    std.sys.Stdio.write_out("Logging out; the switch happens at the next login.\n")?
+priv fn request(switch: Request) needs { std.sys.Stdio, Session, Saved } fails { Stop } {
+    Saved.put_request(switch)?
+    let _ = std.sys.Stdio.write_out("Logging out; the switch happens at the next login.\n") ?? ()
     if !Session.log_out() {
-        std.sys.Stdio.write_out("Could not reach umbriel; log out yourself to apply.\n")?
+        let _ = std.sys.Stdio.write_out("Could not reach umbriel; log out yourself to apply.\n") ?? ()
     }
 }
 
-priv fn apply() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Card, Binder, Vms, Session } fails { Stop, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let pending = state_file("pending")?
-    let text = std.sys.Fs.read_text(pending)?
-    std.sys.Fs.remove(pending)?
-    let switch = std.json.decode<Request>(text)?
+priv fn apply() needs { std.sys.Clock, std.sys.Stdio, Card, Binder, Vms, Session, Saved } fails { Stop } {
+    let request = Saved.take_request()?
     // The request may be from an earlier boot, where the addresses could differ.
     check_card(.Cached)?
-    match switch {
+    match request {
         .Vm { name } => {
+            // Before the card moves: a VM that cannot start would leave the host without it.
+            require_vm(name)?
             to_vfio()?
             start_vm(name)?
         },
@@ -310,10 +371,10 @@ priv fn apply() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, C
     }
 }
 
-priv fn to_vfio() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Card, Binder, Session } fails { Stop, std.sys.IoError } {
+priv fn to_vfio() needs { std.sys.Clock, Card, Binder, Session, Saved } fails { Stop } {
     if on_vfio() { return }
     // The unit runs `restore` however apply ends, killed for taking too long included.
-    std.sys.write_text(state_file("stopped")?, "")?
+    Saved.set_services_down()?
     // LACT keeps the card open.
     if !Session.stop_lact()? { fail Stop { why: "could not stop lactd" } }
     // PipeWire keeps the card's HDMI audio open, and snd_hda_intel's unbind waits for it.
@@ -325,7 +386,7 @@ priv fn to_vfio() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Card, Binder, 
     }
     check_card(.Live)?
     for f in FUNCTIONS {
-        if Card.driver(f.addr) != "vfio-pci" && !Binder.to_vfio(f.addr)? {
+        if Card.driver(f.addr) != VFIO && !Binder.to_vfio(f.addr)? {
             fail Stop {
                 why: "could not move ${f.addr} to vfio-pci; the dGPU functions are on: ${drivers()}. Run vm-switch host to go back."
             }
@@ -333,7 +394,7 @@ priv fn to_vfio() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Card, Binder, 
     }
 }
 
-priv fn start_vm(vm: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Card, Vms, Session } fails { Stop, std.sys.IoError } {
+priv fn start_vm(vm: str) needs { std.sys.Clock, std.sys.Stdio, Card, Vms, Session, Saved } fails { Stop } {
     if !on_vfio() {
         fail Stop {
             why: "the dGPU functions are on: ${drivers()}, not vfio-pci; not starting $vm. Run vm-switch host to go back."
@@ -349,18 +410,18 @@ priv fn start_vm(vm: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sy
             why: "could not start $vm; the dGPU stays on vfio-pci. Retry with vm-switch vm $vm, or run vm-switch host."
         }
     }
-    std.sys.Stdio.write_out("Started $vm.\n")?
+    let _ = std.sys.Stdio.write_out("Started $vm.\n") ?? ()
 }
 
 priv fn to_host() needs { std.sys.Clock, Card, Binder, Vms } fails { Stop } {
     if on_host() { return }
     if !Vms.running()?.is_empty() { fail Stop { why: "a VM is still running; the dGPU stays with it" } }
-    if Card.driver(GPU) != "amdgpu" { require_clean_handoff("give it back to the host")? }
+    if Card.driver(GPU) != FUNCTIONS[0].host_driver { require_clean_handoff("give it back to the host")? }
     check_card(.Live)?
     for f in FUNCTIONS {
         // "none": a detach that unbound the host driver but failed before vfio-pci took over.
         let driver = Card.driver(f.addr)
-        if (driver == "vfio-pci" || driver == "none") && !Binder.to_host(f.addr)? {
+        if (driver == VFIO || driver == "none") && !Binder.to_host(f.addr)? {
             fail Stop { why: "could not give ${f.addr} back to the host; the dGPU functions are on: ${drivers()}" }
         }
     }
@@ -370,35 +431,31 @@ priv fn to_host() needs { std.sys.Clock, Card, Binder, Vms } fails { Stop } {
 }
 
 /// Brings back what `to_vfio` stops.
-priv fn restore() needs { std.sys.Fs, std.sys.Env, Session } fails { Stop, std.sys.IoError } {
-    let down: Vec<str> = []
+priv fn restore() needs { Session, Saved } fails { Stop } {
+    let down = []
     if !Session.start_lact() { down.push("lactd") }
     if !Session.start_audio() { down.push("PipeWire") }
     if !down.is_empty() { fail Stop { why: "could not restart ${std.text.join(down, " ")}" } }
-    let stopped = state_file("stopped")?
-    if std.sys.Fs.exists(stopped)? { std.sys.Fs.remove(stopped)? }
-}
-
-/// A file in this program's state directory, which it creates.
-priv fn state_file(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Stop, std.sys.IoError } {
-    let .Some(state) = std.sys.state_dir() else { fail Stop { why: "HOME is not set" } }
-    std.sys.Fs.make_dir_all("$state/vm-switch")?
-    "$state/vm-switch/$name"
+    Saved.clear_services_down()?
 }
 
 // ── Checks ──────────────────────────────────────────────────────────────────────────────────────
 
 priv fn drivers() -> str needs { Card } { std.text.join([Card.driver(f.addr) for f in FUNCTIONS], " ") }
 
-priv fn on_vfio() -> bool needs { Card } { drivers() == "vfio-pci vfio-pci" }
+priv fn on_vfio() -> bool needs { Card } {
+    for f in FUNCTIONS { if Card.driver(f.addr) != VFIO { return false } }
+    true
+}
 
 priv fn on_host() -> bool needs { Card } {
-    drivers() == std.text.join([f.host_driver.clone() for f in FUNCTIONS], " ") && Card.has_display_node()
+    for f in FUNCTIONS { if Card.driver(f.addr) != f.host_driver { return false } }
+    Card.has_display_node()
 }
 
 priv fn check_card(from: Ids) needs { Card } fails { Stop } {
     for f in FUNCTIONS {
-        let id = Card.id(f.addr, from) ?? "missing"
+        let id = Card.id(f.addr, from)
         if id == "ffff:ffff" {
             fail Stop { why: "${f.addr} stopped responding; using it now could hang the host. Reboot to recover." }
         }
@@ -408,6 +465,10 @@ priv fn check_card(from: Ids) needs { Card } fails { Stop } {
             }
         }
     }
+}
+
+priv fn require_vm(vm: str) needs { Vms } fails { Stop } {
+    if !Vms.defined(vm)? { fail Stop { why: "could not look up $vm in libvirt" } }
 }
 
 /// A secondary bus reset after Windows has used the card leaves it dead and the host crawling or

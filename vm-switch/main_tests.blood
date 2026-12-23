@@ -2,7 +2,7 @@ namespace vm_switch
 
 priv const AUDIO: str = "0000:03:00.1"
 priv const PENDING: str = "/state/vm-switch/pending"
-priv const STOPPED: str = "/state/vm-switch/stopped"
+priv const DOWN: str = "/state/vm-switch/services-down"
 
 /// The programs behind the services, acting on a machine kept in `MemFs`: `/vms` lists the running
 /// VMs, `/klog` is the kernel log, `/release` the lines it gains when amdgpu loses the card, and
@@ -12,32 +12,33 @@ priv layer Programs: std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let args = [if arg.contains(" ") { "'$arg'" } else { arg.clone() } for arg in cmd.args]
         let line = "${cmd.program} ${std.text.join(args, " ")}".trim()
-        line = line.replace("/usr/bin/virsh -c qemu:///system ", "virsh ")
+        line = line.replace("/usr/bin/virsh -c qemu:///system ", "libvirt ")
         let broken = line == text("/broken")
         let inert = text("/inert")
         let ok = !broken
         let stdout = ""
-        match line.clone() {
-            "virsh list --name" => stdout = text("/vms"),
+        match line {
+            "libvirt list --name" => stdout = text("/vms"),
             "journalctl -k -b -o cat --no-pager" => stdout = text("/klog"),
             "fuser -s /dev/dri/by-path/pci-0000:03:00.0-card /dev/dri/by-path/pci-0000:03:00.0-render" => ok = std.sys.Fs.exists("/busy")?,
             "fuser /dev/dri/by-path/pci-0000:03:00.0-card /dev/dri/by-path/pci-0000:03:00.0-render" => stdout = " 11 22",
             _ => {
                 note("/log", line)?
-                match line.clone() {
+                match line {
                     _ if broken || line == inert => {},
-                    "virsh nodedev-detach pci_0000_03_00_0" => {
+                    "libvirt nodedev-detach pci_0000_03_00_0" => {
                         bind(GPU, "vfio-pci")?
                         note("/klog", text("/release"))?
                     },
-                    "virsh nodedev-detach pci_0000_03_00_1" => bind(AUDIO, "vfio-pci")?,
-                    "virsh nodedev-reattach pci_0000_03_00_0" => bind(GPU, "amdgpu")?,
-                    "virsh nodedev-reattach pci_0000_03_00_1" => bind(AUDIO, "snd_hda_intel")?,
-                    "virsh shutdown AutoVirt" => std.sys.write_text("/vms", text("/vms-after-shutdown"))?,
-                    "virsh dominfo AutoVirt" | "virsh dominfo 'Win 11'" | "virsh start AutoVirt" | "virsh start 'Win 11'" => {},
+                    "libvirt nodedev-detach pci_0000_03_00_1" => bind(AUDIO, "vfio-pci")?,
+                    "libvirt nodedev-reattach pci_0000_03_00_0" => bind(GPU, "amdgpu")?,
+                    "libvirt nodedev-reattach pci_0000_03_00_1" => bind(AUDIO, "snd_hda_intel")?,
+                    "libvirt shutdown AutoVirt" => std.sys.write_text("/vms", text("/vms-after-shutdown"))?,
+                    "libvirt dominfo AutoVirt" | "libvirt dominfo 'Win 11'" | "libvirt start AutoVirt" | "libvirt start 'Win 11'" => {},
                     "systemctl --no-ask-password stop lactd.service" | "systemctl --no-ask-password start lactd.service" => {},
                     "systemctl --user stop pipewire-pulse.socket pipewire.socket pipewire-pulse.service wireplumber.service pipewire.service" => {},
-                    "systemctl --user start pipewire-pulse.socket pipewire.service" | "pw-dump" | "umbriel msg session-quit" => {},
+                    "systemctl --user start pipewire-pulse.socket pipewire.service" | "umbriel msg session-quit" => {},
+                    "pw-dump" if cmd.timeout_ns == 3_000_000_000 => {},
                     _ if line.starts_with("systemd-run ") => {},
                     _ => fail std.sys.io(std.sys.IoKind.NotFound, "/unknown command: $line"),
                 }
@@ -73,8 +74,8 @@ priv fn bound() -> str needs { std.sys.Fs } {
     std.text.join(links, " ").replace("/drivers/", "")
 }
 
-priv const HOST: str = "amdgpu snd_hda_intel"
-priv const VFIO: str = "vfio-pci vfio-pci"
+priv const ON_HOST: str = "amdgpu snd_hda_intel"
+priv const ON_VFIO: str = "vfio-pci vfio-pci"
 
 /// The RX 7800 XT with its functions on these drivers, and amdgpu's log to match.
 priv fn install(gpu: str, audio: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
@@ -108,13 +109,13 @@ priv fn kill_card(addr: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/sys/bus/pci/devices/$addr/config", [0xff, 0xff, 0xff, 0xff])?
 }
 
-priv fn vm_switch(args: Vec<str>) -> u8 needs { Machine, std.sys.Env, std.sys.Env.TestControl } {
+priv fn vm_switch(args: Vec<str>) -> u8 needs { Machine, std.sys.Env.TestControl } {
     std.sys.Env.Test.clear_args()
     for arg in args { std.sys.Env.Test.push_arg(arg) }
     provide { System } { run_command() }
 }
 
-priv fn login(request: str) -> u8 needs { Machine, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+priv fn login(request: str) -> u8 needs { Machine, std.sys.Env.TestControl } fails { std.sys.IoError } {
     std.sys.write_text(PENDING, request)?
     vm_switch(["apply"])
 }
@@ -127,23 +128,24 @@ test "vm: logs out, and the next login hands the card over and starts the VM" {
     provide { Machine } {
         install("amdgpu", "snd_hda_intel")?
         assert vm_switch(["vm", "Win 11"]) == 0
-        assert bound() == HOST
+        assert bound() == ON_HOST
         assert vm_switch(["apply"]) == 0
-        assert bound() == VFIO
+        assert bound() == ON_VFIO
         assert !std.sys.Fs.exists(PENDING)?
-        assert !std.sys.Fs.exists(STOPPED)?
+        assert !std.sys.Fs.exists(DOWN)?
         // The order is the safety contract: nothing may hold the card when it moves.
         assert text("/log") == """
-            virsh dominfo 'Win 11'
+            libvirt dominfo 'Win 11'
             umbriel msg session-quit
+            libvirt dominfo 'Win 11'
             systemctl --no-ask-password stop lactd.service
             systemctl --user stop pipewire-pulse.socket pipewire.socket pipewire-pulse.service wireplumber.service pipewire.service
-            virsh nodedev-detach pci_0000_03_00_0
-            virsh nodedev-detach pci_0000_03_00_1
+            libvirt nodedev-detach pci_0000_03_00_0
+            libvirt nodedev-detach pci_0000_03_00_1
             systemctl --no-ask-password start lactd.service
             systemctl --user start pipewire-pulse.socket pipewire.service
             pw-dump
-            virsh start 'Win 11'
+            libvirt start 'Win 11'
 
             """
     }
@@ -153,7 +155,7 @@ test "vm: starts at once when the card is already on vfio-pci" {
     provide { Machine } {
         install("vfio-pci", "vfio-pci")?
         assert vm_switch(["vm"]) == 0
-        assert text("/log").ends_with("virsh start AutoVirt\n")
+        assert text("/log").ends_with("libvirt start AutoVirt\n")
         assert !std.sys.Fs.exists(PENDING)?
     }
 }
@@ -161,14 +163,15 @@ test "vm: starts at once when the card is already on vfio-pci" {
 test "vm: refuses a VM libvirt does not know, a second VM, or a missing no_bus_reset" {
     provide { Machine } {
         install("amdgpu", "snd_hda_intel")?
-        std.sys.write_text("/broken", "virsh dominfo AutoVirt")?
+        std.sys.write_text("/broken", "libvirt dominfo AutoVirt")?
         assert vm_switch(["vm"]) == 1
-        assert stderr().contains("could not find AutoVirt in libvirt")
+        assert stderr().contains("could not look up AutoVirt in libvirt")
         std.sys.write_text("/broken", "")?
         std.sys.write_text("/vms", "AutoVirt\n\n")?
         assert vm_switch(["vm"]) == 1
         assert stderr().contains("already running: AutoVirt")
         std.sys.Fs.remove_tree("/sys/module/no_bus_reset")?
+        std.sys.write_text("/sys/module/no_bus_reset", "")?
         assert vm_switch(["vm"]) == 1
         assert stderr().contains("sudo modprobe no_bus_reset")
         assert !std.sys.Fs.exists(PENDING)?
@@ -187,13 +190,13 @@ test "apply: never moves a card at a shifted address, or one that stopped respon
             assert login(VM)? == 1
             assert stderr().contains("$addr is 1002:1478, not the RX 7800 XT")
             assert !text("/log").contains("systemctl")
-            assert bound() == HOST
+            assert bound() == ON_HOST
         }
     }
 }
 
 test "apply: a damaged request touches nothing" {
-    for damaged in ["", "{\"Vm\":{\"name\":\"Auto", "$VM\n$VM", "vm AutoVirt"] {
+    for damaged in ["\u{ff}", "", "{\"Vm\":{\"name\":\"Auto", "$VM\n$VM", "vm AutoVirt"] {
         provide { Machine } {
             install("amdgpu", "snd_hda_intel")?
             assert login(damaged)? == 1
@@ -205,6 +208,18 @@ test "apply: a damaged request touches nothing" {
     }
 }
 
+test "apply: leaves the card with the host when libvirt cannot start such a VM" {
+    for name in ["", "Auto\\u0000Virt", "Deleted"] {
+        provide { Machine } {
+            install("amdgpu", "snd_hda_intel")?
+            assert login(VM.replace("AutoVirt", name))? == 1
+            assert !text("/log").contains("systemctl")
+            assert bound() == ON_HOST
+            assert !std.sys.Fs.exists(PENDING)?
+        }
+    }
+}
+
 test "apply: waits 15 seconds for the card to be free, then names who holds it" {
     provide { Machine } {
         install("amdgpu", "snd_hda_intel")?
@@ -212,7 +227,7 @@ test "apply: waits 15 seconds for the card to be free, then names who holds it" 
         assert login(VM)? == 1
         assert std.sys.Clock.Test.reading() == 15_000_000_000
         assert stderr().contains("still in use by: steam mpv")
-        assert bound() == HOST
+        assert bound() == ON_HOST
     }
 }
 
@@ -222,7 +237,6 @@ test "apply: starts a VM only if amdgpu let go before vfio-pci took the card" {
     let init = "amdgpu $GPU: initializing kernel modesetting"
     let unsure = "could not confirm that amdgpu let go"
     let cases: Vec<(str, str, u64)> = [
-        ("$good", "", 0),
         ("vfio-pci 0000:04:00.0: ttm finalized\n$good", "", 0),
         ("$late", "after vfio-pci took it", 0),
         ("$late\n$good", "after vfio-pci took it", 0),
@@ -235,9 +249,9 @@ test "apply: starts a VM only if amdgpu let go before vfio-pci took the card" {
             install("amdgpu", "snd_hda_intel")?
             std.sys.write_text("/release", release)?
             assert login(VM)? == if refusal.is_empty() { 0 } else { 1 }
-            assert stderr().contains(refusal)
+            assert if refusal.is_empty() { stderr().is_empty() } else { stderr().contains(refusal) }
             assert std.sys.Clock.Test.reading() == wait * 1_000_000_000
-            assert text("/log").contains("virsh start") == refusal.is_empty()
+            assert text("/log").contains("libvirt start") == refusal.is_empty()
         }
     }
 }
@@ -251,7 +265,7 @@ test "start: refuses a card that died on vfio-pci, or an unloaded no_bus_reset" 
         kill_card(AUDIO)?
         assert login(VM)? == 1
         assert stderr().contains("$AUDIO stopped responding")
-        assert !text("/log").contains("virsh start")
+        assert !text("/log").contains("libvirt start")
     }
 }
 
@@ -268,7 +282,7 @@ test "apply: keeps the card on vfio-pci while a VM runs, or when amdgpu could no
         note("/klog", "vfio-pci $GPU: [drm] amdgpu: ttm finalized")?
         assert login("\"Host\"")? == 1
         assert stderr().contains("not safe to give it back to the host")
-        assert bound() == VFIO
+        assert bound() == ON_VFIO
     }
 }
 
@@ -278,7 +292,7 @@ test "host: waits for the VMs to shut down, and the next login brings the card b
         std.sys.write_text("/vms", "AutoVirt\n\n")?
         assert vm_switch(["host"]) == 0
         assert vm_switch(["apply"]) == 0
-        assert bound() == HOST
+        assert bound() == ON_HOST
         // The host switch stops no service, so the unit's `restore` has nothing to do.
         assert vm_switch(["restore"]) == 0
         assert !text("/log").contains("systemctl")
@@ -300,7 +314,7 @@ test "apply: recovers a card left without a driver by a failed detach" {
     provide { Machine } {
         install("none", "snd_hda_intel")?
         assert login("\"Host\"")? == 0
-        assert bound() == HOST
+        assert bound() == ON_HOST
     }
 }
 
@@ -332,17 +346,17 @@ test "restore: brings the services back after apply stopped short, and again unt
             pw-dump
 
             """
-        assert bound() == HOST
+        assert bound() == ON_HOST
     }
 }
 
 test "start: starts no VM while a function is on another driver, whatever virsh said" {
     provide { Machine } {
         install("amdgpu", "snd_hda_intel")?
-        std.sys.write_text("/inert", "virsh nodedev-detach pci_0000_03_00_1")?
+        std.sys.write_text("/inert", "libvirt nodedev-detach pci_0000_03_00_1")?
         assert login(VM)? == 1
         assert stderr().contains("the dGPU functions are on: vfio-pci snd_hda_intel, not vfio-pci")
-        assert !text("/log").contains("virsh start")
+        assert !text("/log").contains("libvirt start")
     }
 }
 
@@ -351,7 +365,7 @@ test "start: starts no VM without PipeWire, which QEMU needs" {
         install("amdgpu", "snd_hda_intel")?
         std.sys.write_text("/broken", "pw-dump")?
         assert login(VM)? == 1
-        assert std.sys.Fs.exists(STOPPED)?
-        assert !text("/log").contains("virsh start")
+        assert std.sys.Fs.exists(DOWN)?
+        assert !text("/log").contains("libvirt start")
     }
 }
