@@ -192,9 +192,8 @@ priv fn require_clean_handoff(purpose: str) needs { std.sys.Process, std.sys.Clo
 
 priv fn start_vm(vm: str) needs { Machine } fails { Stop, std.sys.IoError } {
     if !on_vfio() {
-        let now = drivers()
         fail Stop {
-            why: "the dGPU functions are on: $now, not vfio-pci; not starting $vm. Run vm-switch host to go back."
+            why: "the dGPU functions are on: ${drivers()}, not vfio-pci; not starting $vm. Run vm-switch host to go back."
         }
     }
     require_clean_handoff("start a VM")?
@@ -266,8 +265,7 @@ priv fn restore_services() needs { std.sys.Process } fails { Stop } {
     if (run(["systemctl", "--user", "start", "pipewire-pulse.socket", "pipewire.service"]) ?? .None) is .None
         || (run(["timeout", "3s", "pw-dump"]) ?? .None) is .None { down.push("PipeWire") }
     if !down.is_empty() {
-        let names = std.text.join(down, " ")
-        fail Stop { why: "could not restart $names" }
+        fail Stop { why: "could not restart ${std.text.join(down, " ")}" }
     }
 }
 
@@ -300,9 +298,8 @@ priv fn to_vfio() needs { Machine } fails { Stop, std.sys.IoError } {
     check_card(.Live)?
     for func in FUNCS {
         if driver(func) != "vfio-pci" && virsh("nodedev-detach", node(func))? is .None {
-            let now = drivers()
             fail Stop {
-                why: "could not move $func to vfio-pci; the dGPU functions are on: $now. Run vm-switch host to go back."
+                why: "could not move $func to vfio-pci; the dGPU functions are on: ${drivers()}. Run vm-switch host to go back."
             }
         }
     }
@@ -310,8 +307,7 @@ priv fn to_vfio() needs { Machine } fails { Stop, std.sys.IoError } {
 
 /// libvirt's name for a PCI function.
 priv fn node(func: str) -> str {
-    let id = func.replace(":", "_").replace(".", "_")
-    "pci_$id"
+    "pci_$func".replace(":", "_").replace(".", "_")
 }
 
 priv fn to_host() needs { Machine } fails { Stop, std.sys.IoError } {
@@ -323,16 +319,14 @@ priv fn to_host() needs { Machine } fails { Stop, std.sys.IoError } {
         // "none": a detach that unbound the host driver but failed before vfio-pci took over.
         let current = driver(func)
         if (current == "vfio-pci" || current == "none") && virsh("nodedev-reattach", node(func))? is .None {
-            let now = drivers()
-            fail Stop { why: "could not give $func back to the host; the dGPU functions are on: $now" }
+            fail Stop { why: "could not give $func back to the host; the dGPU functions are on: ${drivers()}" }
         }
     }
     for _ in 0..20 {
         if on_host() { return }
         std.sys.Clock.sleep(std.time.millis(500))
     }
-    let now = drivers()
-    fail Stop { why: "the dGPU did not come back (functions on: $now); power off fully to recover" }
+    fail Stop { why: "the dGPU did not come back (functions on: ${drivers()}); power off fully to recover" }
 }
 
 priv fn apply() needs { Machine, std.sys.Env } fails { Stop, std.sys.IoError, std.Malformed } {
