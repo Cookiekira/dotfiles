@@ -1,0 +1,13 @@
+[Unit]
+Description=Hand the dGPU to the host or a VM before the graphical session starts
+Before=graphical-session-pre.target
+ConditionPathExists=%S/vm-switch/pending
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/vm-switch apply
+# Bounded so a stuck stop job cannot hold up login; the iGPU session starts anyway.
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=graphical-session-pre.target
