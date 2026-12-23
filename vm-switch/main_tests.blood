@@ -196,7 +196,7 @@ test "apply: never moves a card at a shifted address, or one that stopped respon
 }
 
 test "apply: a damaged request touches nothing" {
-    for damaged in ["\u{ff}", "", "{\"Vm\":{\"name\":\"Auto", "$VM\n$VM", "vm AutoVirt"] {
+    for damaged in ["", "{\"Vm\":{\"name\":\"Auto", "$VM\n$VM", "vm AutoVirt"] {
         provide { Machine } {
             install("amdgpu", "snd_hda_intel")?
             assert login(damaged)? == 1
@@ -205,6 +205,12 @@ test "apply: a damaged request touches nothing" {
             // The session is not up yet, so the notification waits 15 seconds for it.
             assert text("/log") == "systemd-run --user --quiet --on-active=15s --timer-property=AccuracySec=1s notify-send -a vm-switch -u critical vm-switch '$why'\n"
         }
+    }
+    provide { Machine } {
+        install("amdgpu", "snd_hda_intel")?
+        std.sys.Fs.write(PENDING, [0xff])?
+        assert vm_switch(["apply"]) == 1
+        assert !std.sys.Fs.exists(PENDING)?
     }
 }
 
