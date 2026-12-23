@@ -6,6 +6,8 @@ ConditionPathExists=%S/vm-switch/pending
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/vm-switch apply
+# Runs however apply ends, timeout included: LACT and PipeWire must not stay down.
+ExecStopPost=%h/.local/bin/vm-switch restore
 # Bounded so a stuck stop job cannot hold up login; the iGPU session starts anyway.
 TimeoutStartSec=90s
 
